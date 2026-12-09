@@ -57,19 +57,21 @@ class UpdateHealthRequest(BaseModel):
     response_time: float = Field(ge=0, allow_inf_nan=False)
 
 
-
 @app.post("/check", status_code=201, response_model=CheckResponse)
 def check(request: URLRequest, db: Session = Depends(get_db)):
 
-    result = check_url(str(request.url))
-
     try:
+        # Step 1: Perform health check
+        result = check_url(str(request.url))
+
+        # Step 2: Find existing monitored service
         service = db.execute(
             select(MonitoredService).where(
                 MonitoredService.url == str(request.url)
             )
         ).scalar_one_or_none()
 
+        # Step 3: Create service if it doesn't exist
         if not service:
             service = MonitoredService(
                 name=str(request.url),
@@ -78,6 +80,7 @@ def check(request: URLRequest, db: Session = Depends(get_db)):
             db.add(service)
             db.flush()
 
+        # Step 4: Create health check record
         health_check = HealthCheck(
             service_id=service.id,
             status_code=result["status_code"],
@@ -99,11 +102,20 @@ def check(request: URLRequest, db: Session = Depends(get_db)):
     except SQLAlchemyError:
         db.rollback()
         logger.exception("Database error while inserting health check record")
+
         raise HTTPException(
             status_code=500,
-            detail="Database error occurred while inserting health check record."
+            detail="Unable to save health check. Please try again."
         )
 
+    except Exception:
+        db.rollback()
+        logger.exception("Unexpected error while performing health check")
+
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred. Please try again."
+        )
 
 
 @app.get("/history", response_model=list[HealthCheckResponse])
@@ -118,8 +130,8 @@ def history(
 ):
     try:
         query = select(HealthCheck).options(
-    selectinload(HealthCheck.service)
-)
+            selectinload(HealthCheck.service)
+        )
 
         # Filtering
         if health:
@@ -154,7 +166,6 @@ def history(
         result = db.execute(query)
         records = result.scalars().all()
 
-        # Convert ORM objects into JSON-friendly dictionaries
         return [
             {
                 "id": record.id,
@@ -170,12 +181,22 @@ def history(
         ]
 
     except SQLAlchemyError:
+        db.rollback()
         logger.exception("Database error while fetching health check history")
+
         raise HTTPException(
             status_code=500,
-            detail="Database error occurred while fetching health check records."
+            detail="Unable to fetch health check history. Please try again."
         )
 
+    except Exception:
+        db.rollback()
+        logger.exception("Unexpected error while fetching health check history")
+
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred. Please try again."
+        )
 
 
 @app.get("/summary", response_model=SummaryResponse)
@@ -211,14 +232,28 @@ def summary(db: Session = Depends(get_db)):
             "healthy_checks": healthy,
             "unhealthy_checks": unhealthy,
             "health_percentage": health_percentage,
-            "average_response_time": round(avg_response_time, 2) if avg_response_time is not None else 0
+            "average_response_time": (
+                round(avg_response_time, 2)
+                if avg_response_time is not None else 0
+            )
         }
 
     except SQLAlchemyError:
+        db.rollback()
         logger.exception("Database error while fetching health summary")
+
         raise HTTPException(
             status_code=500,
-            detail="Database error occurred while fetching health summary."
+            detail="Unable to fetch health summary. Please try again."
+        )
+
+    except Exception:
+        db.rollback()
+        logger.exception("Unexpected error while fetching health summary")
+
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred. Please try again."
         )
 
 
@@ -231,21 +266,17 @@ def check_multiple_urls(
 
     try:
         for url in request.urls:
-
             url = str(url)
 
-            # Perform health check
             result = check_url(url)
             results.append(result)
 
-            # Find existing service
             service = db.execute(
                 select(MonitoredService).where(
                     MonitoredService.url == url
                 )
             ).scalar_one_or_none()
 
-            # Create service if it doesn't exist
             if not service:
                 service = MonitoredService(
                     name=url,
@@ -254,7 +285,6 @@ def check_multiple_urls(
                 db.add(service)
                 db.flush()
 
-            # Create health check
             health_check = HealthCheck(
                 service_id=service.id,
                 status_code=result["status_code"],
@@ -266,7 +296,6 @@ def check_multiple_urls(
 
             db.add(health_check)
 
-        # Commit all records together
         db.commit()
 
         logger.info(
@@ -281,7 +310,16 @@ def check_multiple_urls(
 
         raise HTTPException(
             status_code=500,
-            detail="Database error occurred while inserting health check records."
+            detail="Unable to save health check records. Please try again."
+        )
+
+    except Exception:
+        db.rollback()
+        logger.exception("Unexpected error while performing multiple health checks")
+
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred. Please try again."
         )
 
 
@@ -295,7 +333,9 @@ def update_health(
         health_check = db.get(HealthCheck, id)
 
         if not health_check:
-            logger.warning(f"Update failed: Health check record ID={id} not found")
+            logger.warning(
+                f"Update failed: Health check record ID={id} not found"
+            )
             raise HTTPException(
                 status_code=404,
                 detail="Record not found!"
@@ -304,18 +344,32 @@ def update_health(
         health_check.response_time = request.response_time
 
         db.commit()
+
         logger.info(
             f"Health check record updated successfully: ID={id}, New response time={request.response_time}"
         )
 
         return {"message": "Record updated successfully!"}
 
+    except HTTPException:
+        raise
+
     except SQLAlchemyError:
         db.rollback()
         logger.exception("Database error while updating health check record")
+
         raise HTTPException(
             status_code=500,
-            detail="Database error occurred while updating health check record."
+            detail="Unable to update health check record. Please try again."
+        )
+
+    except Exception:
+        db.rollback()
+        logger.exception("Unexpected error while updating health check record")
+
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred. Please try again."
         )
 
 
@@ -328,7 +382,9 @@ def delete_health(
         health_check = db.get(HealthCheck, id)
 
         if not health_check:
-            logger.warning(f"Delete failed: Health check record ID={id} not found")
+            logger.warning(
+                f"Delete failed: Health check record ID={id} not found"
+            )
             raise HTTPException(
                 status_code=404,
                 detail="Record not found!"
@@ -336,17 +392,32 @@ def delete_health(
 
         db.delete(health_check)
         db.commit()
-        logger.info(f"Health check record deleted successfully: ID={id}")
 
+        logger.info(
+            f"Health check record deleted successfully: ID={id}"
+        )
 
         return {"message": "Record deleted successfully!"}
+
+    except HTTPException:
+        raise
 
     except SQLAlchemyError:
         db.rollback()
         logger.exception("Database error while deleting health check record")
+
         raise HTTPException(
             status_code=500,
-            detail="Database error occurred while deleting health check record."
+            detail="Unable to delete health check record. Please try again."
+        )
+
+    except Exception:
+        db.rollback()
+        logger.exception("Unexpected error while deleting health check record")
+
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred. Please try again."
         )
 
 if __name__ == "__main__":
